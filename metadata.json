@@ -1,5 +1,5 @@
 
 {
-  "name": "Generador de Pruebas de Seguridad para Redes Sociales",
-  "description": "Una aplicación web que utiliza la API de Gemini para generar casos de prueba de seguridad para plataformas de redes sociales, enfocándose en la identificación y filtrado de contenido dañino."
+  "name": "Chatbot de Inversiones Financieras",
+  "description": "Un chatbot inteligente que responde preguntas sobre varios tipos de cuentas de inversión, impulsado por la API de Gemini. Proporciona información clara y educativa para ayudar a los usuarios a comprender sus opciones de inversión."
 }

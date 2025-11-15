@@ -1,208 +1,239 @@
 
-import React, { useState, useMemo, useEffect } from 'react';
-import { HARM_CATEGORIES } from './constants.ts';
-import type { HarmCategory, TestCase } from './types.ts';
-import { useGeminiGenerator } from './hooks/useGeminiGenerator.ts';
-import { ShieldCheckIcon, SparklesIcon, WarningIcon, ResetIcon, ShareIcon } from './components/icons.tsx';
-import CategoryButton from './components/CategoryButton.tsx';
-import TestResultCard from './components/TestResultCard.tsx';
-import Loader from './components/Loader.tsx';
-import ShareModal from './components/ShareModal.tsx';
+import React, { useState, useEffect, useRef, FormEvent } from 'react';
+import { GoogleGenAI, Chat } from '@google/genai';
 
+// --- TYPES ---
+interface Message {
+  id: string;
+  role: 'user' | 'model';
+  content: string;
+}
+
+type InitializationStatus = 'pending' | 'success' | 'error';
+
+// --- ICONS ---
+const BotIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8 text-white" viewBox="0 0 24 24" fill="currentColor">
+    <path d="M12 2a10 10 0 0 0-9.995 9.083A10 10 0 0 0 12 22a10 10 0 0 0 10-10A10 10 0 0 0 12 2zm-1.005 15.083a1 1 0 0 1-1.99 0v-2.083a1 1 0 1 1 1.99 0v2.083zm5.995 0a1 1 0 0 1-1.99 0v-2.083a1 1 0 1 1 1.99 0v2.083zM12 8a2 2 0 1 1 0-4 2 2 0 0 1 0 4zm-4 4a1 1 0 0 1-2 0 1 1 0 0 1 2 0zm8 0a1 1 0 0 1-2 0 1 1 0 0 1 2 0z"/>
+  </svg>
+);
+
+const UserIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8 text-white" viewBox="0 0 24 24" fill="currentColor">
+    <path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>
+  </svg>
+);
+
+const SendIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" viewBox="0 0 24 24" fill="currentColor">
+    <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+  </svg>
+);
+
+const LoadingDots = () => (
+    <div className="flex items-center space-x-1">
+        <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce [animation-delay:-0.3s]"></div>
+        <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce [animation-delay:-0.15s]"></div>
+        <div className="w-2 h-2 bg-slate-400 rounded-full animate-bounce"></div>
+    </div>
+);
+
+const WarningIcon = () => (
+    <svg xmlns="http://www.w3.org/2000/svg" className="h-12 w-12 text-yellow-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+    </svg>
+);
+
+
+// --- MAIN APP COMPONENT ---
 export default function App() {
-  const [selectedCategories, setSelectedCategories] = useState<Set<HarmCategory>>(new Set());
-  const [testCases, setTestCases] = useState<TestCase[]>([]);
+  const [initializationStatus, setInitializationStatus] = useState<InitializationStatus>('pending');
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [userInput, setUserInput] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { generateTests, isLoading, clearResults: clearGeneratorState } = useGeminiGenerator(setTestCases, setError);
-  const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+  const chatRef = useRef<Chat | null>(null);
+  const chatContainerRef = useRef<HTMLDivElement>(null);
+
+  const SYSTEM_INSTRUCTION = `Eres un asistente de IA experto para un sitio web de servicios financieros. Tu nombre es 'FinancieroBot'. Tu propósito es responder preguntas sobre diferentes tipos de cuentas de inversión como 401(k)s, IRAs (Tradicional y Roth), cuentas de corretaje, y fondos mutuos. Proporciona explicaciones claras, concisas y fáciles de entender. Comienza siempre tu primera respuesta con un saludo amigable y preséntate. IMPORTANTE: Incluye siempre un descargo de responsabilidad al final de cada respuesta que diga: 'Esta información es solo para fines educativos y no debe considerarse como asesoramiento financiero. Por favor, consulte a un asesor financiero calificado para obtener asesoramiento personalizado.' No respondas a preguntas que no estén relacionadas con finanzas o inversiones.`;
 
   useEffect(() => {
-    const hash = window.location.hash;
-    if (hash.startsWith('#data=')) {
+    async function initializeChat() {
       try {
-        const base64Data = hash.substring(6);
-        const jsonString = decodeURIComponent(escape(atob(base64Data)));
-        const sharedTestCases: TestCase[] = JSON.parse(jsonString);
-
-        if (Array.isArray(sharedTestCases) && sharedTestCases.length > 0) {
-          setTestCases(sharedTestCases);
-          history.replaceState(null, '', window.location.pathname + window.location.search);
+        if (!process.env.API_KEY) {
+          throw new Error("La variable de entorno API_KEY no está configurada.");
         }
+        const ai = new GoogleGenAI({ apiKey: process.env.API_KEY, vertexai: true });
+        const newChat = ai.chats.create({
+          model: 'gemini-2.5-flash',
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+          },
+        });
+        chatRef.current = newChat;
+
+        const initialBotMessageId = Date.now().toString();
+        setMessages([{ id: initialBotMessageId, role: 'model', content: '' }]);
+        setIsLoading(true);
+
+        const responseStream = await newChat.sendMessageStream({ message: "Hola, preséntate." });
+        
+        let fullResponse = '';
+        for await (const chunk of responseStream) {
+            fullResponse += chunk.text;
+            setMessages(prev => prev.map(msg => msg.id === initialBotMessageId ? {...msg, content: fullResponse} : msg));
+        }
+        setInitializationStatus('success');
       } catch (e) {
-        console.error("Failed to parse shared data from URL", e);
-        setError("No se pudieron cargar los datos compartidos. El enlace puede estar dañado.");
-        history.replaceState(null, '', window.location.pathname + window.location.search);
+        console.error(e);
+        const errorMessage = e instanceof Error ? e.message : 'Ocurrió un error desconocido al inicializar el chat.';
+        setError(errorMessage);
+        setInitializationStatus('error');
+      } finally {
+        setIsLoading(false);
       }
     }
+    initializeChat();
   }, []);
 
-  const handleCategoryClick = (category: HarmCategory) => {
-    setSelectedCategories(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(category)) {
-        newSet.delete(category);
-      } else {
-        newSet.add(category);
-      }
-      return newSet;
-    });
-  };
-
-  const handleGenerateClick = () => {
-    if (selectedCategories.size > 0) {
-      generateTests(Array.from(selectedCategories));
+  useEffect(() => {
+    if (chatContainerRef.current) {
+      chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
     }
-  };
+  }, [messages, isLoading]);
 
-  const handleReset = () => {
-    setSelectedCategories(new Set());
-    clearGeneratorState();
-  };
+  const handleSendMessage = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedInput = userInput.trim();
+    if (!trimmedInput || isLoading || !chatRef.current) return;
 
-  const sortedTestCases = useMemo(() => {
-    return [...testCases].sort((a, b) => a.category.localeCompare(b.category));
-  }, [testCases]);
+    const userMessage: Message = { id: Date.now().toString(), role: 'user', content: trimmedInput };
+    const modelMessageId = (Date.now() + 1).toString();
+    const modelMessagePlaceholder: Message = { id: modelMessageId, role: 'model', content: '' };
 
-  const shareUrl = useMemo(() => {
-    if (testCases.length === 0) return '';
+    setMessages(prev => [...prev, userMessage, modelMessagePlaceholder]);
+    setUserInput('');
+    setIsLoading(true);
+    setError(null);
+
     try {
-      const jsonString = JSON.stringify(testCases);
-      const base64Data = btoa(unescape(encodeURIComponent(jsonString)));
-      const url = new URL(window.location.origin + window.location.pathname);
-      url.hash = `data=${base64Data}`;
-      return url.toString();
+      const stream = await chatRef.current.sendMessageStream({ message: trimmedInput });
+      let fullResponse = '';
+      for await (const chunk of stream) {
+        fullResponse += chunk.text;
+        setMessages(prev => prev.map(msg => msg.id === modelMessageId ? {...msg, content: fullResponse} : msg));
+      }
     } catch (e) {
-      console.error("Error creating share URL", e);
-      return '';
+      console.error(e);
+      const errorMessage = e instanceof Error ? e.message : 'Lo siento, no pude procesar tu solicitud.';
+      setMessages(prev => prev.map(msg => msg.id === modelMessageId ? {...msg, content: `Error: ${errorMessage}`} : msg));
+    } finally {
+      setIsLoading(false);
     }
-  }, [testCases]);
+  };
+
+  if (initializationStatus === 'pending') {
+    return (
+      <div className="flex flex-col items-center justify-center h-screen bg-slate-900 text-white">
+        <h1 className="text-2xl font-bold mb-4">Inicializando Chatbot...</h1>
+        <LoadingDots />
+      </div>
+    );
+  }
+
+  if (initializationStatus === 'error') {
+    return (
+      <div className="flex flex-col items-center justify-center h-screen bg-slate-900 text-white p-4 text-center">
+        <WarningIcon />
+        <h1 className="text-2xl font-bold mt-4 mb-2 text-red-500">Error de Configuración</h1>
+        <p className="max-w-md mb-4">No se pudo inicializar el chatbot. La causa más probable es que la `API_KEY` no esté configurada correctamente en Vercel.</p>
+        <div className="bg-slate-800 p-4 rounded-lg text-left max-w-lg">
+            <p className="font-bold mb-2">Acción Requerida:</p>
+            <ol className="list-decimal list-inside space-y-2">
+                <li>Ve a tu panel de control de Vercel.</li>
+                <li>Selecciona este proyecto y ve a <code className="bg-slate-900 px-1 rounded">Settings</code> &rarr; <code className="bg-slate-900 px-1 rounded">Environment Variables</code>.</li>
+                <li>Asegúrate de que existe una variable llamada <code className="bg-slate-900 px-1 rounded">API_KEY</code>.</li>
+                <li>Asegúrate de que su valor sea tu clave de API de Google Gemini correcta.</li>
+                <li>Si realizas algún cambio, Vercel iniciará un nuevo despliegue automáticamente.</li>
+            </ol>
+        </div>
+        <p className="mt-4 text-sm text-slate-400">Mensaje de error técnico: {error}</p>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-gray-900 text-gray-300 font-sans">
-      <main className="max-w-4xl mx-auto px-4 py-8 sm:py-12">
-        <header className="text-center mb-10">
-          <div className="flex justify-center items-center gap-3 mb-2">
-            <ShieldCheckIcon className="h-10 w-10 text-blue-400" />
-            <h1 className="text-3xl sm:text-4xl font-bold text-white tracking-tight">
-              Generador de Pruebas de Seguridad
-            </h1>
-          </div>
-          <p className="text-lg text-gray-400">
-            Crea casos de prueba para filtrar contenido dañino en plataformas de redes sociales.
-          </p>
-        </header>
+    <div className="flex flex-col h-screen bg-slate-900 text-white font-sans">
+      <header className="p-4 border-b border-slate-700 shadow-lg bg-slate-800/50 backdrop-blur-sm">
+        <h1 className="text-xl font-bold text-center text-cyan-400">FinancieroBot Asistente</h1>
+      </header>
 
-        <section className="bg-gray-800/50 border border-gray-700 rounded-lg p-6 mb-8 shadow-lg">
-          <h2 className="text-xl font-semibold text-white mb-4">1. Selecciona las categorías de contenido</h2>
-          <div className="flex flex-wrap gap-3">
-            {HARM_CATEGORIES.map(category => (
-              <CategoryButton
-                key={category.id}
-                category={category}
-                isSelected={selectedCategories.has(category)}
-                onClick={() => handleCategoryClick(category)}
-                disabled={isLoading}
-              />
-            ))}
-          </div>
-        </section>
-
-        <section className="text-center mb-8">
-          <div className="flex flex-wrap justify-center items-center gap-4">
-            <button
-              onClick={handleGenerateClick}
-              disabled={selectedCategories.size === 0 || isLoading}
-              className="inline-flex items-center justify-center gap-2 px-8 py-3 font-semibold text-white bg-blue-600 rounded-md shadow-lg transition-all duration-200 ease-in-out hover:bg-blue-500 disabled:bg-gray-600 disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900 focus:ring-blue-500"
-              aria-busy={isLoading}
-            >
-              {isLoading ? (
-                <>
-                  <Loader />
-                  Generando...
-                </>
-              ) : (
-                <>
-                  <SparklesIcon className="h-5 w-5" />
-                  Generar Pruebas
-                </>
-              )}
-            </button>
-            {(testCases.length > 0 || error) && (
-               <button
-                  onClick={handleReset}
-                  disabled={isLoading}
-                  className="inline-flex items-center justify-center gap-2 px-6 py-3 font-semibold text-gray-300 bg-gray-700 rounded-md shadow-lg transition-colors duration-200 ease-in-out hover:bg-gray-600 disabled:opacity-50"
-                  aria-label="Reiniciar"
-                >
-                  <ResetIcon className="h-5 w-5" />
-                  Reiniciar
-                </button>
+      <main ref={chatContainerRef} className="flex-1 overflow-y-auto p-6 space-y-6">
+        {messages.map((msg) => (
+          <div key={msg.id} className={`flex items-start gap-4 animate-fade-in-up ${msg.role === 'user' ? 'justify-end' : ''}`}>
+            {msg.role === 'model' && (
+              <div className="flex-shrink-0 w-10 h-10 rounded-full bg-cyan-500 flex items-center justify-center shadow-md">
+                <BotIcon />
+              </div>
             )}
-            {testCases.length > 0 && !isLoading && !error && (
-              <button
-                onClick={() => setIsShareModalOpen(true)}
-                className="inline-flex items-center justify-center gap-2 px-6 py-3 font-semibold text-white bg-green-700 rounded-md shadow-lg transition-colors duration-200 ease-in-out hover:bg-green-600 disabled:opacity-50"
-                aria-label="Compartir resultados"
-              >
-                <ShareIcon className="h-5 w-5" />
-                Compartir
-              </button>
+            <div className={`max-w-xl p-4 rounded-2xl shadow-md ${msg.role === 'user' ? 'bg-blue-600 rounded-br-none' : 'bg-slate-700 rounded-bl-none'}`}>
+              <p className="whitespace-pre-wrap">{msg.content || <LoadingDots />}</p>
+            </div>
+             {msg.role === 'user' && (
+              <div className="flex-shrink-0 w-10 h-10 rounded-full bg-slate-600 flex items-center justify-center shadow-md">
+                <UserIcon />
+              </div>
             )}
           </div>
-        </section>
-
-        <section aria-live="polite">
-          {isLoading && (
-            <div className="space-y-4">
-              <h2 className="text-xl font-semibold text-white">Generando casos de prueba...</h2>
-              {[...Array(3)].map((_, i) => (
-                <div key={i} className="bg-gray-800/50 border border-gray-700 rounded-lg p-4 animate-pulse">
-                  <div className="h-4 bg-gray-700 rounded w-1/4 mb-3"></div>
-                  <div className="h-6 bg-gray-700 rounded w-3/4 mb-4"></div>
-                  <div className="space-y-2">
-                    <div className="h-4 bg-gray-700 rounded w-full"></div>
-                    <div className="h-4 bg-gray-700 rounded w-5/6"></div>
-                  </div>
+        ))}
+        {isLoading && messages[messages.length - 1]?.role === 'user' && (
+             <div className="flex items-start gap-4">
+                <div className="flex-shrink-0 w-10 h-10 rounded-full bg-cyan-500 flex items-center justify-center shadow-md">
+                    <BotIcon />
                 </div>
-              ))}
+                <div className="max-w-xl p-4 rounded-2xl shadow-md bg-slate-700 rounded-bl-none flex items-center">
+                    <LoadingDots />
+                </div>
             </div>
-          )}
-
-          {error && (
-            <div className="bg-red-900/30 border border-red-700 text-red-300 px-4 py-3 rounded-lg relative flex items-start gap-3" role="alert">
-              <WarningIcon className="h-6 w-6 flex-shrink-0 mt-0.5" />
-              <div>
-                <strong className="font-bold">Error al generar.</strong>
-                <span className="block sm:inline ml-1">{error}</span>
-              </div>
-            </div>
-          )}
-
-          {!isLoading && testCases.length > 0 && (
-            <div>
-              <h2 className="text-2xl font-bold text-white mb-6">Resultados de Pruebas Generadas</h2>
-              <div className="space-y-5">
-                {sortedTestCases.map((testCase) => (
-                  <TestResultCard key={testCase.id} testCase={testCase} />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {!isLoading && testCases.length === 0 && !error && (
-             <div className="text-center py-10 px-6 bg-gray-800/50 border-2 border-dashed border-gray-700 rounded-lg">
-                <SparklesIcon className="mx-auto h-12 w-12 text-gray-500" />
-                <h3 className="mt-2 text-lg font-medium text-white">Listo para generar pruebas</h3>
-                <p className="mt-1 text-gray-400">Selecciona una o más categorías y haz clic en "Generar Pruebas" para comenzar.</p>
-            </div>
-          )}
-        </section>
+        )}
       </main>
-      <ShareModal
-        isOpen={isShareModalOpen}
-        onClose={() => setIsShareModalOpen(false)}
-        shareUrl={shareUrl}
-      />
+
+      <footer className="p-4 bg-slate-900/80 backdrop-blur-sm border-t border-slate-700">
+        <form onSubmit={handleSendMessage} className="max-w-3xl mx-auto flex items-center gap-3">
+          <input
+            type="text"
+            value={userInput}
+            onChange={(e) => setUserInput(e.target.value)}
+            placeholder="Pregunta sobre cuentas de inversión..."
+            aria-label="Tu pregunta"
+            disabled={isLoading}
+            className="flex-1 p-3 bg-slate-800 border border-slate-600 rounded-full focus:ring-2 focus:ring-cyan-500 focus:outline-none transition-all duration-300 disabled:opacity-50"
+          />
+          <button
+            type="submit"
+            disabled={isLoading || !userInput.trim()}
+            aria-label="Enviar mensaje"
+            className="p-3 bg-cyan-500 rounded-full text-white hover:bg-cyan-600 disabled:bg-slate-600 disabled:cursor-not-allowed transition-colors duration-300 focus:ring-2 focus:ring-cyan-400 focus:outline-none"
+          >
+            <SendIcon />
+          </button>
+        </form>
+      </footer>
+      <style jsx>{`
+        @keyframes fade-in-up {
+          from {
+            opacity: 0;
+            transform: translateY(10px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+        .animate-fade-in-up {
+          animation: fade-in-up 0.5s ease-out forwards;
+        }
+      `}</style>
     </div>
   );
 }
